@@ -180,6 +180,90 @@ _RSYNC_CLOSE_FAILED = re.compile(
     r'close failed on "([^"]+)".*Input/output error',
     re.I | re.S,
 )
+_RSYNC_FAILED_SET_TIMES = re.compile(r"failed to set times on ", re.I)
+
+
+def _remount_ltfs(
+    device: str,
+    mount_point: str,
+    ltfs_proc_holder: list,
+    process_holder: Optional[list],
+    on_log: Optional[Callable[[str], None]] = None,
+) -> None:
+    """
+    Unmount and remount LTFS at mount_point (e.g. after volume went read-only).
+    Updates ltfs_proc_holder[0] and appends the new ltfs process to process_holder.
+    """
+    def log(line: str) -> None:
+        if on_log:
+            on_log(line)
+
+    sg_device = nst_to_sg(device)
+    if not sg_device:
+        raise TapeBackupError(
+            "Cannot resolve tape device to SCSI generic device for LTFS remount."
+        )
+
+    log("Remounting LTFS at %s…" % mount_point)
+    if os.path.ismount(mount_point):
+        for cmd in (["fusermount", "-u", mount_point], ["umount", mount_point]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=30)
+                break
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                continue
+
+    old = ltfs_proc_holder[0] if ltfs_proc_holder else None
+    if old is not None and old.poll() is None:
+        old.terminate()
+        try:
+            old.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            old.kill()
+    if process_holder is not None:
+        process_holder[:] = [
+            p for p in process_holder
+            if p is not old and p.poll() is None
+        ]
+
+    ltfs_proc = subprocess.Popen(
+        ["ltfs", "-o", "devname=" + sg_device, mount_point],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ltfs_proc_holder[0] = ltfs_proc
+    if process_holder is not None:
+        process_holder.append(ltfs_proc)
+
+    deadline = time.monotonic() + LTFS_MOUNT_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        if ltfs_proc.poll() is not None:
+            if os.path.ismount(mount_point):
+                break
+            err = ""
+            if ltfs_proc.stderr:
+                try:
+                    err = ltfs_proc.stderr.read()
+                except (OSError, ValueError):
+                    pass
+            err = (err or "").strip()
+            raise TapeBackupError(
+                "LTFS remount failed (ltfs exited early)."
+                + (("\nltfs stderr: " + err) if err else "")
+            )
+        if os.path.ismount(mount_point):
+            log("LTFS remounted at %s" % mount_point)
+            return
+        time.sleep(0.5)
+
+    if ltfs_proc.poll() is None:
+        ltfs_proc.terminate()
+        try:
+            ltfs_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            ltfs_proc.kill()
+    raise TapeBackupError("LTFS remount timed out.")
 
 
 def _parse_rsync_progress2(line: str) -> tuple[Optional[int], Optional[int]]:
@@ -209,6 +293,33 @@ def _parse_rsync_progress2(line: str) -> tuple[Optional[int], Optional[int]]:
         return int(float(size_str) * mult), pct
     except ValueError:
         return None, pct
+
+
+def _rsync_stderr_is_times_only(lines: list[str]) -> bool:
+    """True if every substantive rsync error line is a directory/file utimes failure."""
+    saw_times = False
+    for line in lines:
+        seg = (line or "").strip()
+        if not seg:
+            continue
+        parsed_bytes, pct = _parse_rsync_progress2(seg)
+        if pct is not None or parsed_bytes is not None:
+            continue
+        low = seg.lower()
+        if low.startswith("rsync error:"):
+            continue
+        if "some files/attrs were not transferred" in low:
+            continue
+        if _RSYNC_CLOSE_FAILED.search(seg):
+            return False
+        if _RSYNC_FAILED_SET_TIMES.search(seg):
+            saw_times = True
+            continue
+        if "read-only file system" in low:
+            saw_times = True
+            continue
+        return False
+    return saw_times
 
 
 def unmount_leftover_ltfs_mounts(on_log: Optional[Callable[[str], None]] = None) -> int:
@@ -394,6 +505,8 @@ def _rsync_to_mount_with_retries(
     mount_point: str,
     paths: list[str],
     *,
+    device: str,
+    ltfs_proc_holder: list,
     total_bytes: Optional[int],
     on_progress: Optional[Callable[[str], None]],
     on_progress_update: Optional[Callable[[int, Optional[int], float], None]],
@@ -403,8 +516,9 @@ def _rsync_to_mount_with_retries(
 ) -> None:
     """
     Rsync paths onto an already-mounted LTFS volume.
-    On receiver Input/output error (close failed), auto-exclude that path and retry
-    so a multi-TB backup does not abort on one bad file.
+    On receiver Input/output error (close failed), auto-exclude that path, remount
+    LTFS (volume may have gone read-only), and retry so a multi-TB backup does not
+    abort on one bad file. Times-only exit 23 is treated as success.
     """
     def log(line: str) -> None:
         if on_log:
@@ -412,6 +526,7 @@ def _rsync_to_mount_with_retries(
 
     exclude_extra: list[str] = []
     max_auto_excludes = 100
+    remounted_for_exit_23 = False
     start_time = time.monotonic()
     while True:
         if cancel_check and cancel_check():
@@ -421,7 +536,7 @@ def _rsync_to_mount_with_retries(
             extra_excludes.extend(["--exclude", pat])
         log("Running rsync to %s" % mount_point)
         cmd = [
-            "rsync", "-rltD", "--partial", "--append-verify",
+            "rsync", "-rltD", "--omit-dir-times", "--partial", "--append-verify",
             "--no-perms", "--no-owner", "--no-group",
             "--exclude", "Thumbs.db", "--exclude", ".DS_Store",
         ] + extra_excludes + [
@@ -564,6 +679,9 @@ def _rsync_to_mount_with_retries(
                 except OSError:
                     pass
 
+        if process_holder is not None and process_holder and process_holder[-1] is proc:
+            process_holder.pop()
+
         if proc.returncode == 0:
             break
         err_text = "\n".join(attempt_stderr)
@@ -584,8 +702,25 @@ def _rsync_to_mount_with_retries(
                     os.remove(failed_abs)
             except OSError as e:
                 log("Could not remove partial %s: %s" % (failed_abs, e))
-            if process_holder is not None and process_holder and process_holder[-1] is proc:
-                process_holder.pop()
+            _remount_ltfs(
+                device, mount_point, ltfs_proc_holder, process_holder, on_log=on_log,
+            )
+            remounted_for_exit_23 = False
+            continue
+        if proc.returncode == 23 and _rsync_stderr_is_times_only(
+            [ln for ln in err_text.splitlines() if ln.strip()]
+        ):
+            log(
+                "Warning: data transferred but some timestamps could not be set "
+                "(rsync exit 23; volume may have been read-only)."
+            )
+            break
+        if proc.returncode == 23 and not remounted_for_exit_23:
+            log("rsync exit 23 with non-times errors; remounting LTFS and retrying…")
+            _remount_ltfs(
+                device, mount_point, ltfs_proc_holder, process_holder, on_log=on_log,
+            )
+            remounted_for_exit_23 = True
             continue
         raise TapeBackupError(
             "rsync failed with exit code %s" % proc.returncode
@@ -638,7 +773,7 @@ def run_ltfs_rsync(
     if total_bytes == 0:
         total_bytes = None
     mount_point = None
-    ltfs_proc = None
+    ltfs_proc_holder: list = [None]
 
     def log(line: str) -> None:
         if on_log:
@@ -657,6 +792,7 @@ def run_ltfs_rsync(
             stderr=subprocess.PIPE,
             text=True,
         )
+        ltfs_proc_holder[0] = ltfs_proc
         if process_holder is not None:
             process_holder.append(ltfs_proc)
         timeout = LTFS_MOUNT_TIMEOUT_SEC
@@ -703,6 +839,8 @@ def run_ltfs_rsync(
         _rsync_to_mount_with_retries(
             mount_point,
             paths,
+            device=device,
+            ltfs_proc_holder=ltfs_proc_holder,
             total_bytes=total_bytes,
             on_progress=on_progress,
             on_progress_update=on_progress_update,
@@ -731,6 +869,7 @@ def run_ltfs_rsync(
                 os.rmdir(mount_point)
             except OSError:
                 pass
+        ltfs_proc = ltfs_proc_holder[0]
         if ltfs_proc and ltfs_proc.poll() is None:
             ltfs_proc.terminate()
             try:
