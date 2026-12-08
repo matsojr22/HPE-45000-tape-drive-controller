@@ -480,16 +480,12 @@ def _rsync_to_mount_with_retries(
         stderr_buffer = ""
 
         def timer_tick():
+            # Refresh elapsed/ETA only. Do not du the mount: on resume the tape
+            # already holds data and that falsely snaps progress to 100%.
             while not stop_timer.wait(1.0):
                 if proc.poll() is not None:
                     return
                 elapsed = time.monotonic() - start_time
-                if mount_point:
-                    dest_size = _compute_total_size([mount_point], timeout=10)
-                    if dest_size > 0:
-                        bytes_ref[0] = max(bytes_ref[0], dest_size)
-                    if total_bytes and total_bytes > 0:
-                        bytes_ref[0] = min(bytes_ref[0], total_bytes)
                 if on_progress_update:
                     on_progress_update(bytes_ref[0], total_bytes, elapsed)
 
