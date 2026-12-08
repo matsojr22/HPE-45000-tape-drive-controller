@@ -18,7 +18,9 @@ except ImportError:
     pty = None  # type: ignore[assignment]
 
 from .capacity import nst_to_sg
-from .backup import TapeBackupError
+from .backup import TapeBackupError, rewind
+
+LTFS_MOUNT_TIMEOUT_SEC = 300
 
 
 def _compute_total_size(paths: list[str], timeout: int = 3600) -> int:
@@ -120,13 +122,17 @@ def tape_has_ltfs(device: str) -> bool:
     mount_point = None
     ltfs_proc = None
     try:
+        try:
+            rewind(device)
+        except TapeBackupError:
+            pass
         mount_point = tempfile.mkdtemp(prefix="ltfs_detect_")
         ltfs_proc = subprocess.Popen(
             ["ltfs", "-o", "devname=" + sg_device, mount_point],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        timeout = 20
+        timeout = LTFS_MOUNT_TIMEOUT_SEC
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if ltfs_proc.poll() is not None:
@@ -170,6 +176,10 @@ def tape_has_ltfs(device: str) -> bool:
 
 # rsync --info=progress2: "105.45M 13% 602.83kB/s 0:02:50" or "1,234,567  12%" or similar
 _RSYNC_PROGRESS2 = re.compile(r"^\s*([\d.,]+\s*[KMG]?)\s+(\d+)%")
+_RSYNC_CLOSE_FAILED = re.compile(
+    r'close failed on "([^"]+)".*Input/output error',
+    re.I | re.S,
+)
 
 
 def _parse_rsync_progress2(line: str) -> tuple[Optional[int], Optional[int]]:
@@ -299,6 +309,8 @@ def mount_ltfs_only(
             on_log(line)
 
     unmount_leftover_ltfs_mounts(on_log=log)
+    rewind(device)
+    log("Rewound tape before LTFS mount.")
     mount_point = tempfile.mkdtemp(prefix="ltfs_tape_")
     log("Mounting LTFS at %s" % mount_point)
     ltfs_proc = subprocess.Popen(
@@ -309,7 +321,7 @@ def mount_ltfs_only(
     )
     if process_holder is not None:
         process_holder.append(ltfs_proc)
-    timeout = 30
+    timeout = LTFS_MOUNT_TIMEOUT_SEC
     deadline = time.monotonic() + timeout
     try:
         while time.monotonic() < deadline:
@@ -378,6 +390,221 @@ def mount_ltfs_only(
         raise
 
 
+def _rsync_to_mount_with_retries(
+    mount_point: str,
+    paths: list[str],
+    *,
+    total_bytes: Optional[int],
+    on_progress: Optional[Callable[[str], None]],
+    on_progress_update: Optional[Callable[[int, Optional[int], float], None]],
+    on_log: Optional[Callable[[str], None]],
+    cancel_check: Optional[Callable[[], bool]],
+    process_holder: Optional[list],
+) -> None:
+    """
+    Rsync paths onto an already-mounted LTFS volume.
+    On receiver Input/output error (close failed), auto-exclude that path and retry
+    so a multi-TB backup does not abort on one bad file.
+    """
+    def log(line: str) -> None:
+        if on_log:
+            on_log(line)
+
+    exclude_extra: list[str] = []
+    max_auto_excludes = 100
+    start_time = time.monotonic()
+    while True:
+        if cancel_check and cancel_check():
+            raise TapeBackupError("Backup to LTFS cancelled by user")
+        extra_excludes: list[str] = []
+        for pat in exclude_extra:
+            extra_excludes.extend(["--exclude", pat])
+        log("Running rsync to %s" % mount_point)
+        cmd = [
+            "rsync", "-rltD", "--partial", "--append-verify",
+            "--no-perms", "--no-owner", "--no-group",
+            "--exclude", "Thumbs.db", "--exclude", ".DS_Store",
+        ] + extra_excludes + [
+            "--outbuf=L",
+            "--info=progress2,flist2,stats2",
+        ] + paths + [mount_point + "/"]
+        log(" ".join(cmd))
+        use_pty = pty is not None
+        attempt_stderr: list[str] = []
+        master_fd = None
+        slave_fd = None
+        try:
+            if use_pty:
+                master_fd, slave_fd = pty.openpty()
+        except OSError:
+            use_pty = False
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+                master_fd = None
+            slave_fd = None
+
+        if use_pty and master_fd is not None:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=slave_fd,
+            )
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+            slave_fd = -1
+        else:
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+
+        if process_holder is not None:
+            process_holder.append(proc)
+        bytes_ref = [0]
+        seen_progress2 = [False]
+        seen_non_progress2 = [False]
+        stop_timer = threading.Event()
+        stderr_buffer = ""
+
+        def timer_tick():
+            while not stop_timer.wait(1.0):
+                if proc.poll() is not None:
+                    return
+                elapsed = time.monotonic() - start_time
+                if mount_point:
+                    dest_size = _compute_total_size([mount_point], timeout=10)
+                    if dest_size > 0:
+                        bytes_ref[0] = max(bytes_ref[0], dest_size)
+                    if total_bytes and total_bytes > 0:
+                        bytes_ref[0] = min(bytes_ref[0], total_bytes)
+                if on_progress_update:
+                    on_progress_update(bytes_ref[0], total_bytes, elapsed)
+
+        timer_thread = threading.Thread(target=timer_tick, daemon=True)
+        timer_thread.start()
+        try:
+            chunk_size = 4096
+            while True:
+                if cancel_check and cancel_check():
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                    raise TapeBackupError("Backup to LTFS cancelled by user")
+                if use_pty and master_fd is not None:
+                    try:
+                        chunk_bytes = os.read(master_fd, chunk_size)
+                    except OSError:
+                        chunk_bytes = b""
+                    chunk = chunk_bytes.decode("utf-8", errors="replace") if chunk_bytes else ""
+                else:
+                    chunk = proc.stderr.read(chunk_size) if proc.stderr else ""
+                if chunk:
+                    stderr_buffer += chunk
+                parts = re.split(r"[\r\n]+", stderr_buffer)
+                if chunk or proc.poll() is not None:
+                    stderr_buffer = parts.pop() if parts else ""
+                else:
+                    continue
+                for segment in parts:
+                    seg = segment.strip()
+                    if not seg:
+                        continue
+                    parsed_bytes, pct = _parse_rsync_progress2(segment)
+                    elapsed = time.monotonic() - start_time
+                    if pct is not None or parsed_bytes is not None:
+                        if not seen_progress2[0] and on_progress:
+                            seen_progress2[0] = True
+                            on_progress("Copying to tape…")
+                        if pct is not None and total_bytes and total_bytes > 0:
+                            bytes_ref[0] = int(total_bytes * pct / 100)
+                        elif parsed_bytes is not None:
+                            bytes_ref[0] = parsed_bytes
+                        if on_progress_update:
+                            on_progress_update(bytes_ref[0], total_bytes, elapsed)
+                    else:
+                        if not seen_non_progress2[0] and on_progress:
+                            seen_non_progress2[0] = True
+                            on_progress("Building file list…")
+                        attempt_stderr.append(seg)
+                        if on_log:
+                            log(seg)
+                if not chunk and proc.poll() is not None:
+                    if stderr_buffer.strip():
+                        parsed_bytes, pct = _parse_rsync_progress2(stderr_buffer)
+                        if pct is not None or parsed_bytes is not None:
+                            if pct is not None and total_bytes and total_bytes > 0:
+                                bytes_ref[0] = int(total_bytes * pct / 100)
+                            elif parsed_bytes is not None:
+                                bytes_ref[0] = parsed_bytes
+                            if on_progress_update:
+                                on_progress_update(
+                                    bytes_ref[0], total_bytes,
+                                    time.monotonic() - start_time,
+                                )
+                        else:
+                            attempt_stderr.append(stderr_buffer.strip())
+                            if on_log:
+                                log(stderr_buffer.strip())
+                    break
+            proc.wait()
+        finally:
+            stop_timer.set()
+            timer_thread.join(timeout=2.0)
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+
+        if proc.returncode == 0:
+            break
+        err_text = "\n".join(attempt_stderr)
+        if stderr_buffer.strip():
+            err_text = (err_text + "\n" + stderr_buffer.strip()).strip()
+        m = _RSYNC_CLOSE_FAILED.search(err_text)
+        if m is not None and len(exclude_extra) < max_auto_excludes:
+            failed_abs = m.group(1)
+            prefix = mount_point.rstrip("/") + "/"
+            if failed_abs.startswith(prefix):
+                rel = failed_abs[len(prefix):]
+            else:
+                rel = os.path.basename(failed_abs)
+            log("Auto-excluding after I/O error: %s" % rel)
+            exclude_extra.append(rel)
+            try:
+                if os.path.lexists(failed_abs):
+                    os.remove(failed_abs)
+            except OSError as e:
+                log("Could not remove partial %s: %s" % (failed_abs, e))
+            if process_holder is not None and process_holder and process_holder[-1] is proc:
+                process_holder.pop()
+            continue
+        raise TapeBackupError(
+            "rsync failed with exit code %s" % proc.returncode
+            + (("\n" + err_text[-2000:]) if err_text else "")
+        )
+    if exclude_extra:
+        log("Skipped %s file(s) after I/O errors:" % len(exclude_extra))
+        for rel in exclude_extra:
+            log("  " + rel)
+    if on_progress_update and total_bytes:
+        on_progress_update(total_bytes, total_bytes, time.monotonic() - start_time)
+    if on_progress:
+        on_progress("Backup to LTFS completed.")
+
+
 def run_ltfs_rsync(
     device: str,
     paths: list[str],
@@ -423,6 +650,8 @@ def run_ltfs_rsync(
 
     try:
         unmount_leftover_ltfs_mounts(on_log=log)
+        rewind(device)
+        log("Rewound tape before LTFS mount.")
         mount_point = tempfile.mkdtemp(prefix="ltfs_tape_")
         if on_progress:
             on_progress("Mounting LTFS…")
@@ -434,7 +663,7 @@ def run_ltfs_rsync(
         )
         if process_holder is not None:
             process_holder.append(ltfs_proc)
-        timeout = 30
+        timeout = LTFS_MOUNT_TIMEOUT_SEC
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if ltfs_proc.poll() is not None:
@@ -475,154 +704,16 @@ def run_ltfs_rsync(
             on_progress_update(0, total_bytes, 0.0)
         if on_progress:
             on_progress("Copying to tape…")
-        log("Running rsync to %s" % mount_point)
-        cmd = [
-            "rsync", "-a", "--partial", "--append-verify",
-            "--outbuf=L",
-            "--info=progress2,flist2,stats2",
-        ] + paths + [mount_point + "/"]
-        log(" ".join(cmd))
-        use_pty = pty is not None
-        master_fd = None
-        slave_fd = None
-        try:
-            if use_pty:
-                master_fd, slave_fd = pty.openpty()
-        except OSError:
-            use_pty = False
-            if master_fd is not None:
-                try:
-                    os.close(master_fd)
-                except OSError:
-                    pass
-                master_fd = None
-            slave_fd = None
-
-        if use_pty and master_fd is not None:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=slave_fd,
-            )
-            try:
-                os.close(slave_fd)
-            except OSError:
-                pass
-            slave_fd = -1
-        else:
-            if master_fd is not None:
-                try:
-                    os.close(master_fd)
-                except OSError:
-                    pass
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-
-        if process_holder is not None:
-            process_holder.append(proc)
-        start_time = time.monotonic()
-        bytes_ref = [0]  # mutable so timer thread and read loop can share
-        seen_progress2 = [False]  # first progress2 -> set "Copying to tape…"
-        seen_non_progress2 = [False]  # first other line -> set "Building file list…"
-        stop_timer = threading.Event()
-
-        def timer_tick():
-            while not stop_timer.wait(1.0):
-                if proc.poll() is not None:
-                    return
-                elapsed = time.monotonic() - start_time
-                if mount_point:
-                    dest_size = _compute_total_size([mount_point], timeout=10)
-                    if dest_size > 0:
-                        bytes_ref[0] = max(bytes_ref[0], dest_size)
-                    if total_bytes and total_bytes > 0:
-                        bytes_ref[0] = min(bytes_ref[0], total_bytes)
-                if on_progress_update:
-                    on_progress_update(bytes_ref[0], total_bytes, elapsed)
-
-        timer_thread = threading.Thread(target=timer_tick, daemon=True)
-        timer_thread.start()
-        try:
-            stderr_buffer = ""
-            chunk_size = 4096
-            while True:
-                if cancel_check and cancel_check():
-                    proc.terminate()
-                    proc.wait(timeout=10)
-                    raise TapeBackupError("Backup to LTFS cancelled by user")
-                if use_pty and master_fd is not None:
-                    try:
-                        chunk_bytes = os.read(master_fd, chunk_size)
-                    except OSError:
-                        chunk_bytes = b""
-                    chunk = chunk_bytes.decode("utf-8", errors="replace") if chunk_bytes else ""
-                else:
-                    chunk = proc.stderr.read(chunk_size) if proc.stderr else ""
-                if chunk:
-                    stderr_buffer += chunk
-                parts = re.split(r"[\r\n]+", stderr_buffer)
-                if chunk or proc.poll() is not None:
-                    stderr_buffer = parts.pop() if parts else ""
-                else:
-                    continue
-                for segment in parts:
-                    seg = segment.strip()
-                    if not seg:
-                        continue
-                    parsed_bytes, pct = _parse_rsync_progress2(segment)
-                    elapsed = time.monotonic() - start_time
-                    if pct is not None or parsed_bytes is not None:
-                        if not seen_progress2[0] and on_progress:
-                            seen_progress2[0] = True
-                            on_progress("Copying to tape…")
-                        if pct is not None and total_bytes and total_bytes > 0:
-                            bytes_ref[0] = int(total_bytes * pct / 100)
-                        elif parsed_bytes is not None:
-                            bytes_ref[0] = parsed_bytes
-                        if on_progress_update:
-                            on_progress_update(bytes_ref[0], total_bytes, elapsed)
-                    else:
-                        if not seen_non_progress2[0] and on_progress:
-                            seen_non_progress2[0] = True
-                            on_progress("Building file list…")
-                        if on_log:
-                            log(seg)
-                if not chunk and proc.poll() is not None:
-                    if stderr_buffer.strip():
-                        parsed_bytes, pct = _parse_rsync_progress2(stderr_buffer)
-                        if pct is not None or parsed_bytes is not None:
-                            if pct is not None and total_bytes and total_bytes > 0:
-                                bytes_ref[0] = int(total_bytes * pct / 100)
-                            elif parsed_bytes is not None:
-                                bytes_ref[0] = parsed_bytes
-                            if on_progress_update:
-                                on_progress_update(
-                                    bytes_ref[0], total_bytes,
-                                    time.monotonic() - start_time,
-                                )
-                        elif on_log:
-                            log(stderr_buffer.strip())
-                    break
-            proc.wait()
-        finally:
-            stop_timer.set()
-            timer_thread.join(timeout=2.0)
-            if master_fd is not None:
-                try:
-                    os.close(master_fd)
-                except OSError:
-                    pass
-        if proc.returncode != 0:
-            raise TapeBackupError("rsync failed with exit code %s" % proc.returncode)
-        if on_progress_update and total_bytes:
-            on_progress_update(total_bytes, total_bytes, time.monotonic() - start_time)
-        if on_progress:
-            on_progress("Backup to LTFS completed.")
+        _rsync_to_mount_with_retries(
+            mount_point,
+            paths,
+            total_bytes=total_bytes,
+            on_progress=on_progress,
+            on_progress_update=on_progress_update,
+            on_log=on_log,
+            cancel_check=cancel_check,
+            process_holder=process_holder,
+        )
     finally:
         if mount_point_holder is not None:
             mount_point_holder[0] = None
