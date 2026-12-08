@@ -192,11 +192,20 @@ def _remount_ltfs(
 ) -> None:
     """
     Unmount and remount LTFS at mount_point (e.g. after volume went read-only).
+    Kills the old ltfs, force/lazy-unmounts, rewinds, then mounts again.
     Updates ltfs_proc_holder[0] and appends the new ltfs process to process_holder.
     """
     def log(line: str) -> None:
         if on_log:
             on_log(line)
+
+    def _drain_ltfs_stderr(proc: Optional[subprocess.Popen]) -> str:
+        if proc is None or proc.stderr is None:
+            return ""
+        try:
+            return (proc.stderr.read() or "").strip()
+        except (OSError, ValueError):
+            return ""
 
     sg_device = nst_to_sg(device)
     if not sg_device:
@@ -205,26 +214,64 @@ def _remount_ltfs(
         )
 
     log("Remounting LTFS at %s…" % mount_point)
-    if os.path.ismount(mount_point):
-        for cmd in (["fusermount", "-u", mount_point], ["umount", mount_point]):
-            try:
-                subprocess.run(cmd, capture_output=True, timeout=30)
-                break
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                continue
 
     old = ltfs_proc_holder[0] if ltfs_proc_holder else None
     if old is not None and old.poll() is None:
+        log("Terminating previous ltfs process…")
         old.terminate()
         try:
             old.wait(timeout=5)
         except subprocess.TimeoutExpired:
             old.kill()
+            try:
+                old.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     if process_holder is not None:
         process_holder[:] = [
             p for p in process_holder
             if p is not old and p.poll() is None
         ]
+
+    unmount_cmds = (
+        ["fusermount", "-u", mount_point],
+        ["fusermount", "-uz", mount_point],
+        ["umount", mount_point],
+        ["umount", "-l", mount_point],
+    )
+    unmount_deadline = time.monotonic() + 60
+    while os.path.ismount(mount_point) and time.monotonic() < unmount_deadline:
+        for cmd in unmount_cmds:
+            if not os.path.ismount(mount_point):
+                break
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                detail = (r.stderr or r.stdout or "").strip()
+                log(
+                    "Unmount %s → exit %s%s"
+                    % (
+                        " ".join(cmd),
+                        r.returncode,
+                        ((": " + detail) if detail else ""),
+                    )
+                )
+            except FileNotFoundError:
+                continue
+            except subprocess.TimeoutExpired:
+                log("Unmount timed out: %s" % " ".join(cmd))
+                continue
+        if os.path.ismount(mount_point):
+            time.sleep(0.5)
+
+    if os.path.ismount(mount_point):
+        raise TapeBackupError(
+            "LTFS remount aborted: could not unmount %s (still mounted after force/lazy attempts)."
+            % mount_point
+        )
+
+    log("Rewinding tape before LTFS remount…")
+    rewind(device)
+    time.sleep(2.0)
 
     ltfs_proc = subprocess.Popen(
         ["ltfs", "-o", "devname=" + sg_device, mount_point],
@@ -240,16 +287,12 @@ def _remount_ltfs(
     while time.monotonic() < deadline:
         if ltfs_proc.poll() is not None:
             if os.path.ismount(mount_point):
-                break
-            err = ""
-            if ltfs_proc.stderr:
-                try:
-                    err = ltfs_proc.stderr.read()
-                except (OSError, ValueError):
-                    pass
-            err = (err or "").strip()
+                log("LTFS remounted at %s" % mount_point)
+                return
+            err = _drain_ltfs_stderr(ltfs_proc)
             raise TapeBackupError(
                 "LTFS remount failed (ltfs exited early)."
+                + (" mount_point still claimed." if os.path.ismount(mount_point) else "")
                 + (("\nltfs stderr: " + err) if err else "")
             )
         if os.path.ismount(mount_point):
@@ -257,13 +300,26 @@ def _remount_ltfs(
             return
         time.sleep(0.5)
 
-    if ltfs_proc.poll() is None:
+    still_running = ltfs_proc.poll() is None
+    still_mounted = os.path.ismount(mount_point)
+    err = ""
+    if still_running:
         ltfs_proc.terminate()
         try:
             ltfs_proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             ltfs_proc.kill()
-    raise TapeBackupError("LTFS remount timed out.")
+            try:
+                ltfs_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    err = _drain_ltfs_stderr(ltfs_proc)
+    raise TapeBackupError(
+        "LTFS remount timed out."
+        + (" ltfs still running until killed." if still_running else " ltfs had already exited.")
+        + (" mount_point was mounted." if still_mounted else " mount_point was not mounted.")
+        + (("\nltfs stderr: " + err) if err else "")
+    )
 
 
 def _parse_rsync_progress2(line: str) -> tuple[Optional[int], Optional[int]]:
